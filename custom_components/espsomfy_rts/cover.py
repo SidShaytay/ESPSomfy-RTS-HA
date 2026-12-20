@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 from typing import Any, Final
 
 import voluptuous as vol
 
 from homeassistant.components.cover import (
+    ATTR_CURRENT_POSITION,
     ATTR_POSITION,
     ATTR_TILT_POSITION,
     CoverDeviceClass,
     CoverEntity,
     CoverEntityFeature,
+    CoverState,
 )
 from homeassistant.components.group.cover import CoverGroup
 from homeassistant.config_entries import ConfigEntry
@@ -21,6 +23,7 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_platform as ep, entity_registry as er
 from homeassistant.helpers.config_validation import make_entity_service_schema
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -75,6 +78,9 @@ ALLOWED_COMMAND = [
     "Favorite",
     "Stop",
 ]
+
+# Allow firmware's queued start (30 s timeout) plus one event delivery margin.
+GROUP_ENDPOINT_REFRESH_DELAY: Final = 31
 
 POSITION_SERVICE_SCHEMA: Final = make_entity_service_schema(
     {vol.Required(ATTR_POSITION): vol.All(vol.Coerce(int), vol.Range(min=0, max=100))}
@@ -199,6 +205,9 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
         self._linked_shade_ids = []
         self._flip_position = False
         self._process_individual = False
+        self._endpoint_request = 0
+        self._cancel_endpoint_refresh: Callable[[], None] | None = None
+        self._force_endpoint_refresh = False
         flipped = 0
         notflipped = 0
         if "linkedShades" in data:
@@ -257,6 +266,7 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
         # self._entities = shade_ids
         self._attr_extra_state_attributes = {ATTR_ENTITY_ID: shade_ids}
         await super().async_added_to_hass()
+        self.async_on_remove(self._async_cancel_endpoint_refresh)
         self.async_on_remove(
             self.coordinator.async_add_listener(
                 self._handle_coordinator_update, self.coordinator_context
@@ -302,6 +312,10 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
+        self._async_cancel_endpoint_refresh()
+        await self._async_open_group(**kwargs)
+
+    async def _async_open_group(self, **kwargs: Any) -> None:
         if self._process_individual:
             await super().async_open_cover(kwargs=kwargs)
         elif self._flip_position:
@@ -311,6 +325,10 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close cover."""
+        self._async_cancel_endpoint_refresh()
+        await self._async_close_group(**kwargs)
+
+    async def _async_close_group(self, **kwargs: Any) -> None:
         if self._process_individual:
             await super().async_close_cover(kwargs=kwargs)
         elif self._flip_position:
@@ -320,23 +338,75 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Hold cover."""
-        # print(f"Stopping Cover id#{self._shade_id}")
+        self._async_cancel_endpoint_refresh()
         await self._controller.api.stop_group(self._group_id)
+
+    @property
+    def force_update(self) -> bool:
+        """Notify state listeners once for an unchanged endpoint estimate."""
+        return self._force_endpoint_refresh
+
+    @callback
+    def _async_cancel_endpoint_refresh(self) -> None:
+        self._endpoint_request += 1
+        if self._cancel_endpoint_refresh is not None:
+            self._cancel_endpoint_refresh()
+            self._cancel_endpoint_refresh = None
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Let capable firmware plan percentages in logical closed coordinates."""
+        self._async_cancel_endpoint_refresh()
+        request = self._endpoint_request
         position = int(kwargs[ATTR_POSITION])
+        before = self.hass.states.get(self.entity_id) if self.hass else None
         if self._controller.api.supports_group_target:
             await self._controller.api.position_group(self._group_id, 100 - position)
         elif position == 100:
-            await self.async_open_cover(**kwargs)
+            await self._async_open_group(**kwargs)
         elif position == 0:
-            await self.async_close_cover(**kwargs)
+            await self._async_close_group(**kwargs)
         else:
             await super().async_set_cover_position(**kwargs)
 
+        if (
+            position not in (0, 100)
+            or before is None
+            or before.state not in (CoverState.OPEN, CoverState.CLOSED)
+            or not isinstance(current := before.attributes.get(ATTR_CURRENT_POSITION), int)
+            or current == position
+            or request != self._endpoint_request
+        ):
+            return
+
+        @callback
+        def refresh_if_unchanged(_now) -> None:
+            # A repeated endpoint request may leave all member estimates
+            # unchanged (e.g. position 1 with a reference still required).
+            # HomeKit's optimistic target needs a state event to settle.
+            # An ACK is not a stop or arrival: do not override subsequent
+            # movement, assume the requested limit, or send a second command.
+            self._cancel_endpoint_refresh = None
+            after = self.hass.states.get(self.entity_id)
+            if (
+                request != self._endpoint_request
+                or not self.available
+                or after is None
+                or after.last_updated != before.last_updated
+            ):
+                return
+            try:
+                self._force_endpoint_refresh = True
+                self.async_write_ha_state()
+            finally:
+                self._force_endpoint_refresh = False
+
+        self._cancel_endpoint_refresh = async_call_later(
+            self.hass, GROUP_ENDPOINT_REFRESH_DELAY, refresh_if_unchanged
+        )
+
     async def async_send_command(self, **kwargs: Any) -> None:
         """Send raw command from SVC."""
+        self._async_cancel_endpoint_refresh()
         cmd = {"groupId": self._group_id, "command": kwargs[ATTR_COMMAND]}
         if ATTR_REPEAT in kwargs:
             cmd[ATTR_REPEAT] = kwargs[ATTR_REPEAT]
@@ -344,6 +414,7 @@ class ESPSomfyGroup(CoverGroup, ESPSomfyEntity):
 
     async def async_send_step_command(self, **kwargs: Any) -> None:
         """Send a raw step command from the service."""
+        self._async_cancel_endpoint_refresh()
         cmd = {
             "groupId": self._group_id,
             "command": f"Step{kwargs[ATTR_DIRECTION]}",
