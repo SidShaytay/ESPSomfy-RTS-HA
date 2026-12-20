@@ -222,3 +222,122 @@ async def test_legacy_http_firmware_retains_group_endpoints_and_member_percentag
             assert device.ops == []
         finally:
             await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.fixture
+def endpoint_refreshes(monkeypatch):
+    """Capture timers to simulate the grace period without sleeping."""
+    from custom_components.espsomfy_rts import cover
+
+    callbacks = []
+
+    def call_later(hass, delay, action):
+        assert delay == cover.GROUP_ENDPOINT_REFRESH_DELAY
+        callbacks.append(action)
+
+        def cancel():
+            if action in callbacks:
+                callbacks.remove(action)
+
+        return cancel
+
+    monkeypatch.setattr(cover, "async_call_later", call_later)
+    return callbacks
+
+
+async def settle_at_unconfirmed_closed(hass, device):
+    """Firmware holds an unconfirmed closed endpoint at 1% open in HA."""
+    entity_id = group_entity(hass)
+    for shade_id in range(1, 11):
+        await device.send("shadeState", shadeId=shade_id, position=99, target=100, direction=0)
+    await until(lambda: hass.states.get(entity_id).attributes["current_position"] == 1)
+    assert hass.states.get(entity_id).state == "open"
+    return entity_id
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_unchanged_endpoint_notifies_listeners_without_faking_closed_or_repeating(
+    hass, entry, device, endpoint_refreshes, native
+):
+    from homeassistant.helpers.event import async_track_state_change_event
+
+    if native:
+        advertise_group_target(device)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    unsubscribe = None
+    try:
+        entity_id = await settle_at_unconfirmed_closed(hass, device)
+        before = hass.states.get(entity_id)
+        events = []
+        unsubscribe = async_track_state_change_event(hass, [entity_id], events.append)
+        await set_group_position(hass, 0)
+        assert device.ops == [
+            ("groupTarget", {"groupId": 1, "target": 100}) if native
+            else ("groupCommand", {"groupId": 1, "command": "down"})
+        ]
+        assert not events
+        assert len(endpoint_refreshes) == 1
+        endpoint_refreshes.pop()(None)
+        await hass.async_block_till_done()
+        assert len(events) == 1
+        reported = events[0].data["new_state"]
+        assert reported.state == "open"
+        assert reported.attributes == before.attributes
+        assert reported.attributes["current_position"] == 1
+        assert len(device.ops) == 1
+    finally:
+        if unsubscribe is not None:
+            unsubscribe()
+        await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("event", ["motion", "disconnect"])
+async def test_real_state_change_is_not_overridden(
+    hass, loaded, device, endpoint_refreshes, event
+):
+    entity_id = await settle_at_unconfirmed_closed(hass, device)
+    await set_group_position(hass, 0)
+    assert len(endpoint_refreshes) == 1
+    if event == "motion":
+        await device.send("shadeState", shadeId=1, position=98, target=100, direction=1)
+        await until(lambda: hass.states.get(entity_id).state == "closing")
+    else:
+        await device.close_sockets()
+        await until(lambda: hass.states.get(entity_id).state == "unavailable")
+    changed = hass.states.get(entity_id)
+    endpoint_refreshes.pop()(None)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id) is changed
+    assert len(device.ops) == 1
+
+
+async def test_refused_endpoint_does_not_schedule_a_state_echo(
+    hass, loaded, device, endpoint_refreshes
+):
+    await settle_at_unconfirmed_closed(hass, device)
+    device.replies["groupCommand"] = {"code": 6, "desc": "Radio TX unavailable"}
+    with pytest.raises(HomeAssistantError, match="Radio TX unavailable"):
+        await set_group_position(hass, 0)
+    assert not endpoint_refreshes
+    assert len(device.ops) == 1
+
+
+@pytest.mark.parametrize("domain,service,data", [
+    ("cover", "open_cover", {}),
+    ("cover", "close_cover", {}),
+    ("cover", "stop_cover", {}),
+    (DOMAIN, "send_command", {"command": "Up"}),
+    (DOMAIN, "send_step_command", {"direction": "Up", "step_size": 1}),
+    ("cover", "set_cover_position", {"position": 1}),
+])
+async def test_new_group_command_cancels_prior_endpoint_echo(
+    hass, loaded, device, endpoint_refreshes, domain, service, data
+):
+    entity_id = await settle_at_unconfirmed_closed(hass, device)
+    await set_group_position(hass, 0)
+    assert len(endpoint_refreshes) == 1
+    await hass.services.async_call(
+        domain, service, {"entity_id": entity_id, **data}, blocking=True,
+    )
+    assert not endpoint_refreshes
